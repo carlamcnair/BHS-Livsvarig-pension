@@ -1,0 +1,2336 @@
+---
+title: "Simulating-BHS-strategy"
+output: html_document
+date: "2026-09-24"
+---
+
+# Settings 
+
+```{r}
+
+pal <- 0  
+
+n_paths_slow <- 10000
+
+n_paths_search <- 10000
+
+n_paths_eval   <- 10000
+
+n_eval_optimal <- 10000
+
+```
+
+# Packages 
+
+```{r}
+
+library(knitr)
+library(tidyverse)
+library(purrr)
+library(patchwork)
+library(dplyr)
+library(ggplot2)
+library(grid)
+library(lattice)
+library(gridExtra)
+library(reshape2)
+library(readxl)
+library(cluster)
+library(factoextra) 
+library(infer)
+library(readr)
+library(skimr)
+library(moderndive)
+library(ISLR)
+library(nleqslv)
+library(hexbin)
+library(xtable)
+library(splines)
+library(survival)
+library(lpSolve)
+library(corrplot)
+library(here)
+library(beepr)
+library(DEoptim)
+library(parallel)
+library(scales)
+
+```
+
+# Colors 
+
+```{r}
+
+colors_primary <- c("#00F0E1", "#19435C", "#FFFFFF")
+
+colors_tertiary <- c("#F61067", "#D6AAFF", "#E4FFAA") 
+
+colors_complementary <- c("#1196A9", "#0DB4BF", "#88F8F1", "#CCFCF9", "#E5FDFC")
+
+thesis_palette <- colorRampPalette(c(colors_complementary[3], colors_complementary[1], colors_primary[2]),
+                   space = "Lab")
+
+
+```
+
+
+# Sourcing simulation codes 
+
+```{r source bhs functions}
+
+source("bhs_1_model.R")
+source("bhs_2_parameter_search.R")
+source("bhs_3_optimal_benchmark.R")
+
+```
+
+```{r sourcing criterion functions}
+
+source("cashflow_criterion_functions_de.R")
+source("cashflow_tuning_functions_de.R")
+
+```
+
+
+# Simulating for optimal risk aversion (different epsilon) 
+
+## Parameters 
+
+
+```{r}
+
+Mortality_unisex <- read_excel("Data/Mortality 2026.xlsx", 
+    sheet = "Mx Lumera")
+
+
+Mortality_unisex <- Mortality_unisex %>%
+  rename(`2026` = `2026.0`)
+
+```
+
+```{r}
+
+alpha_pre  <- 0.072-0.0047
+sigma_pre  <- 0.162
+r_pre      <- 0.031-0.0022
+
+alpha_net  <- (1 - pal) * alpha_pre
+sigma_net  <- (1 - pal) * sigma_pre
+r_net      <- (1 - pal) * r_pre
+gamma_star <- (alpha_net - r_net) / sigma_net^2   
+
+par_default <- list(
+  age0   = 30,     # start of savings
+  k_age  = 65,     # switch age k (kappa)
+  m_age  = 65,     # retirement m
+  n_age  = 110,    # end of policy n
+  dt     = 1/12,
+
+  p      = 30,   # tdkk contribution rate per year
+
+  alpha  = alpha_net,   # equity drift, after PAL
+  sigma  = sigma_net,   # equity volatility, after PAL
+  r      = r_net,       # risk-free rate, after PAL
+  rho    = 0.04,        # subjective discount rate - mild impatience
+  gamma  = gamma_star,  # BHS optimal iff gamma <= (alpha-r)/sigma^2 
+
+  loading = 0,     # pricing mortality mu* = (1 - loading) * mu
+
+  tau    = 89-65,  # GOP length in years (tau_m)
+  i      = 0.0322, # interest rate in the annuity-certain factor K
+  eps    = function(age) ifelse(age < 65, 0, 0.5),  # bequest strength eps(t)
+
+  credits_pre_ret = FALSE,
+
+  n_paths = 10000,
+  seed    = 2026
+)
+
+par_default$mort <- with(par_default,
+  make_cohort_mort(Mortality_unisex, t_ref = 2026 + m_age - age0, age_ref = m_age))
+
+```
+
+## Running simulation 
+
+```{r run-scenarios}
+
+par_B <- par_default
+par_B$seed <- 999
+
+eps_grid <- c(0, 0.25, 0.5, 0.75, 1)
+
+# bequest strength e applies from retirement age onwards, 0 before
+make_eps <- function(e, m_age) {
+  force(e); force(m_age)
+  function(age) ifelse(age >= m_age, e, 0)
+}
+
+scenarios <- setNames(
+  lapply(eps_grid, function(e) list(eps = make_eps(e, par_B$m_age))),
+  paste0("eps = ", eps_grid)
+)
+
+res <- lapply(names(scenarios), function(nm)
+  run_scenario(modifyList(par_B, scenarios[[nm]]), nm))
+
+collect <- function(part) {
+  df <- do.call(rbind, lapply(res, `[[`, part))
+  df$scenario <- factor(df$scenario, levels = names(scenarios))
+  df
+}
+
+summary_df       <- collect("summary")
+quantiles_df     <- collect("quantiles")
+deterministic_df <- collect("deterministic")
+paths_df         <- collect("paths")  # total outpayment
+bequest_df       <- collect("bequest")
+
+```
+
+```{r}
+
+cat(paste(round(summary_df$CEC,1), collapse = " & "), "\\\\\n")
+
+cat(paste(round(summary_df$median_c_at_m,1), collapse = " & "), "\\\\\n")
+
+cat(paste(round(summary_df$median_c_at_gop_end,1), collapse = " & "), "\\\\\n")
+
+```
+
+
+
+## Plot results 
+
+```{r}
+
+scen_levels <- levels(summary_df$scenario)
+eps_labels  <- setNames(paste0("\u03b5 = ", eps_grid), scen_levels)
+scen_cols   <- setNames(thesis_palette(length(scen_levels)),
+  scen_levels)
+eps_labeller <- as_labeller(eps_labels)
+key_scen     <- intersect(paste0("eps = ", c(0, 0.5, 1)), scen_levels)
+default_scen <- paste0("eps = ", par_default$eps(par_B$m_age)[1])
+
+gop_lines <- subset(summary_df, gop_years > 0)
+gop_vline <- function(scen = scen_levels) {
+  geom_vline(data = subset(gop_lines, scenario %in% scen),
+             aes(xintercept = par_B$m_age + gop_years),
+             linetype = "dotted", color = colors_complementary[2])
+}
+
+```
+
+
+```{r}
+
+eps_labels <- setNames(parse(text = paste0("epsilon == ", eps_grid)), scen_levels)
+
+benefit_data <- subset(quantiles_df,
+                       variable == "c_B" & phase == "payout" & scenario %in% key_scen)
+
+scale_eps <- scale_color_manual(values = scen_cols[key_scen],
+                                breaks = key_scen,
+                                labels = eps_labels[key_scen])
+
+benefit_median <- ggplot(benefit_data, aes(x = age, y = q50, color = scenario)) +
+  geom_line() +
+  gop_vline(key_scen) +
+  scale_eps +
+  labs(title    = "Median total benefit",
+       subtitle = "Median over all simulated paths, conditional on survival",
+       x = "Age", y = "Benefit per year (DKK 1,000)", color = NULL) +
+  theme_thesis()
+benefit_median
+
+benefit_median_zoom <- ggplot(benefit_data, aes(x = age, y = q50, color = scenario)) +
+  geom_line() +
+  gop_vline(key_scen) +
+  scale_eps +
+  scale_y_continuous(labels = label_comma(), limits = c(240, 275)) +
+  xlim(c(85, 90)) +
+  labs(title    = "Median total benefit",
+       subtitle = "Median over all simulated paths, conditional on survival",
+       x = "Age", y = "Benefit per year (DKK 1,000)", color = NULL) +
+  theme_thesis()
+benefit_median_zoom
+
+plots <- list(
+  benefit_median = benefit_median,
+  benefit_median_zoom = benefit_median_zoom
+)
+
+for (name in names(plots)) {
+  ggsave(file.path("figures", paste0(name, ".pdf")),
+         plot = plots[[name]], width = 4, height = 3)
+}
+
+```
+
+```{r}
+
+plot_wedge <- function(var, ylab, title, lw = 0.6, age_max = 92) {
+  df <- subset(deterministic_df, age >= par_B$m_age & age <= age_max)
+  df$value <- df[[var]]
+
+  ggplot(df, aes(x = age, y = value, group = scenario)) +
+    geom_line(linewidth = lw, color = colors_complementary[2]) +
+    gop_vline() +
+    labs(title = title, x = "Age", y = ylab) +
+    theme_thesis()
+}
+
+price_wedge_psi <- plot_wedge("psi", expression(psi(t)),
+                              "Effective price of consumption during the guarantee period") +
+  theme(legend.position = "none")
+price_wedge_psi
+
+price_wedge_psi_tilde <- plot_wedge("psi_tilde", expression(tilde(psi)(t)),
+                                    "Effective price of consumption during the guarantee period")
+price_wedge_psi_tilde
+
+
+ggsave(file.path("figures", "price_wedge_psi.pdf"),
+       plot = price_wedge_psi, width = 6.5, height = 3)
+
+```
+
+
+```{r}
+
+q_cols <- intersect(c("q95", "q90", "q75", "q50", "q25", "q10", "q05"),
+                    names(quantiles_df))
+
+q_df <- subset(quantiles_df, variable == "c_B" & phase == "payout" &
+                 scenario == default_scen)
+
+q_long <- do.call(rbind, lapply(q_cols, function(q)
+  data.frame(age = q_df$age, quantile = q, value = q_df[[q]])))
+q_long$quantile <- factor(q_long$quantile, levels = q_cols,
+                          labels = paste0(as.numeric(sub("q", "", q_cols)), "%"))
+
+
+eps_default <- par_default$eps(par_B$m_age)[1]
+
+ramp <-   thesis_palette(4)
+
+q_style <- data.frame(
+  q     = c("95%", "90%", "75%", "50%", "25%", "10%", "5%"),
+  col   = ramp[c(4, 3, 2, 1, 2, 3, 4)],
+  lty   = c("dotted", "dashed", "longdash", "solid", "longdash", "dashed", "dotted"),
+  width = c(1, 1, 1, 1.2, 1, 1, 1))
+
+benefit_quantiles <- ggplot(q_long, aes(x = age, y = value,
+                                        color = quantile, linetype = quantile,
+                                        linewidth = quantile)) +
+  geom_line() +
+  gop_vline(default_scen) +
+  scale_color_manual(values = setNames(q_style$col, q_style$q)) +
+  scale_linetype_manual(values = setNames(q_style$lty, q_style$q)) +
+  scale_linewidth_manual(values = setNames(q_style$width, q_style$q)) +
+  scale_y_continuous(labels = label_comma()) +
+  coord_cartesian(ylim = c(0, 600)) +
+  labs(title = "Total benefit by age",
+       subtitle = "Quantiles of simulated benefit",
+       x = "Age", y = "Benefit per year (DKK 1,000)",
+       color = NULL, linetype = NULL, linewidth = NULL) +
+  guides(color = guide_legend(nrow = 1, keywidth = unit(2.5, "lines"))) +
+  theme_thesis()
+benefit_quantiles
+
+ggsave(file.path("figures", "benefit_quantiles.pdf"),
+       plot = benefit_quantiles, width = 8, height = 4.5)
+
+```
+
+# Simulating for different risk aversions 
+
+## Simulating 
+
+
+```{r testing settings, eval=FALSE, message=FALSE, warning=FALSE, include=FALSE}
+
+run_trace <- function(obj, lower, upper, NP, itermax, seed) {
+  out <- with_local_seed(seed,
+    DEoptim::DEoptim(obj, lower = lower, upper = upper,
+      control = DEoptim::DEoptim.control(NP = NP, itermax = itermax,
+                                         steptol = itermax, trace = FALSE)))
+  list(bv = out$member$bestvalit, bm = out$member$bestmemit)
+}
+
+lower <- c(0, 0); upper <- c(0.05, 0.05)
+itermax_check <- 60
+grid  <- expand.grid(NP = c(10, 20), seed = 1:3)     
+
+tm <- system.time(
+  runs <- lapply(seq_len(nrow(grid)), function(i)
+    run_trace(obj, lower, upper, grid$NP[i], itermax_check, grid$seed[i]))
+)
+tm[["elapsed"]] / 60                                
+
+best_known <- min(sapply(runs, function(r) min(r$bv)))   
+tol        <- 1e-6 * abs(best_known)                     
+
+grid$final_value <- -sapply(runs, function(r) tail(r$bv, 1))
+grid$gen_to_tol  <- sapply(runs, function(r) which(r$bv - best_known <= tol)[1])
+grid$delta_x     <- sapply(runs, function(r) tail(r$bm[, 1], 1))
+grid$delta_y     <- sapply(runs, function(r) tail(r$bm[, 2], 1))
+grid
+
+```
+
+
+```{r message=FALSE, warning=FALSE}
+
+library(future)
+library(future.apply)
+
+gammas <- seq(2,5, by = 0.5)
+
+scenario_name <- "GOP + bequest"
+scenario_par  <- list()
+scenarios     <- setNames(list(scenario_par), scenario_name)  
+parts <- c("summary", "quantiles", "deterministic", "paths", "bequest")
+
+run_gamma <- function(g) {
+  
+  par_g <- modifyList(par_default, c(list(gamma = g), scenario_par))
+
+  est <- estimate_two_stage_de(par_g, n_paths = n_paths_slow)
+  sw  <- switch_table(par_g, est)
+  sw$gamma <- g
+
+  par_g <- modifyList(par_g, est$best[c("k_age", "delta_x", "delta_y")])
+  cat(sprintf("gamma = %g -> switch age %d, delta_x %.4f, delta_y %.4f\n",
+              g, est$best$k_age, est$best$delta_x, est$best$delta_y))
+
+  res <- list(run_scenario(par_g, scenario_name))     
+
+  out <- setNames(lapply(parts, function(p) {
+    df <- do.call(rbind, lapply(res, `[[`, p))
+    df$gamma <- g
+    df
+  }), parts)
+  out$switch <- sw
+  out$best   <- est$best
+  out
+}
+
+future::plan(future::multisession,
+             workers = min(length(gammas), parallel::detectCores() - 1))
+res_gamma <- future.apply::future_lapply(gammas, run_gamma, future.seed = TRUE)
+
+collect_gamma <- function(part) {
+  df <- do.call(rbind, lapply(res_gamma, `[[`, part))
+  if ("scenario" %in% names(df))
+    df$scenario <- factor(df$scenario, levels = names(scenarios))
+  df$gamma <- factor(df$gamma, levels = gammas)
+  df
+}
+
+summary_df_gamma       <- collect_gamma("summary")
+quantiles_df_gamma     <- collect_gamma("quantiles")
+deterministic_df_gamma <- collect_gamma("deterministic")
+paths_df_gamma         <- collect_gamma("paths")  
+bequest_df_gamma       <- collect_gamma("bequest")
+switch_df_gamma        <- collect_gamma("switch")
+
+k_opt_df <- data.frame(gamma = gammas,
+                       do.call(rbind, lapply(res_gamma, `[[`, "best"))[, c("k_age", "delta_x", "delta_y", "CEC")])
+names(k_opt_df)[names(k_opt_df) == "k_age"] <- "k_opt"
+rownames(k_opt_df) <- NULL
+k_opt_df
+
+beep(sound = 10)
+
+```
+
+
+```{r}
+
+cat(paste(k_opt_df$k_opt, collapse = " & "), "\\\\\n")
+
+cat(paste(round(k_opt_df$delta_x*100,2), collapse = " & "), "\\\\\n")
+
+cat(paste(round(k_opt_df$delta_y*100,2), collapse = " & "), "\\\\\n")
+
+optimal_gamma <- bhs_setup(par_default)
+
+round(optimal_gamma$deltaX_th*100,2)
+
+round(optimal_gamma$deltaY_th*100,2)
+
+```
+
+## Validation 
+
+```{r message=TRUE, warning=FALSE}
+
+par_B <- par_default
+
+eps_value <- 0.5
+
+gamma_par <- "gamma"
+kappa_par <- "k_age"
+stopifnot(all(c("gamma", "k_opt") %in% names(k_opt_df)))
+
+make_eps <- function(e, m_age) {
+  force(e); force(m_age)
+  function(age) ifelse(age >= m_age, e, 0)
+}
+
+scenario_names <- paste0("gamma = ", format(k_opt_df$gamma, digits = 3))
+stopifnot(!anyDuplicated(scenario_names))
+
+scenarios <- setNames(
+  lapply(seq_len(nrow(k_opt_df)), function(r) {
+    sc <- list(eps = make_eps(eps_value, par_B$m_age))
+    sc[[gamma_par]] <- k_opt_df$gamma[r]
+    sc[[kappa_par]] <- k_opt_df$k_opt[r]
+    sc
+  }),
+  scenario_names
+)
+
+res <- lapply(names(scenarios), function(nm)
+  run_scenario(modifyList(par_B, scenarios[[nm]]), nm))
+
+collect <- function(part) {
+  df <- do.call(rbind, lapply(res, `[[`, part))
+  df$scenario <- factor(df$scenario, levels = names(scenarios))
+
+  if (!"gamma" %in% names(df))
+    df$gamma <- k_opt_df$gamma[match(as.character(df$scenario), scenario_names)]
+  df
+}
+
+summary_df       <- collect("summary")
+quantiles_df     <- collect("quantiles")
+deterministic_df <- collect("deterministic")
+paths_df         <- collect("paths")  
+bequest_df       <- collect("bequest")
+
+```
+
+
+## Optimal benchmark by backward recursion 
+
+
+```{r}
+
+seed_eval <- 999          
+
+get_cec <- function(p) unname(evaluate_bhs(p)["CEC"])
+
+gamma_def <- par_default$gamma
+gam_all   <- c(gamma_def, gammas)
+best_list <- c(list(NULL), lapply(res_gamma, `[[`, "best"))
+
+loss_df <- data.frame(gamma = gam_all, CEC_BHS = NA_real_, CEC_opt = NA_real_)
+
+for (j in seq_along(gam_all)) {
+  g <- gam_all[j]
+  p <- modifyList(par_default,
+                  list(gamma = g, n_paths = n_eval_optimal, seed = seed_eval))
+
+  if (is.null(best_list[[j]])) {
+    p_bhs <- modifyList(p, list(k_age = p$m_age, delta_x = NULL, delta_y = NULL))
+  } else {
+    p_bhs <- modifyList(p, best_list[[j]][c("k_age", "delta_x", "delta_y")])
+  }
+  loss_df$CEC_BHS[j] <- get_cec(p_bhs)
+
+  loss_df$CEC_opt[j] <- unname(cec_dp(p)["CEC"])
+}
+
+loss_df$loss_pct <- 100 * (1 - loss_df$CEC_BHS / loss_df$CEC_opt)
+
+loss_df_print <- transform(loss_df,
+                           CEC_BHS  = round(CEC_BHS, 2),
+                           CEC_opt  = round(CEC_opt, 2),
+                           loss = CEC_BHS-CEC_opt,
+                           loss_pct = round(loss_pct, 4))
+
+cat(paste(round(loss_df_print$CEC_BHS,1), collapse = " & "), "\\\\\n")
+
+cat(paste(round(loss_df_print$CEC_opt,1), collapse = " & "), "\\\\\n")
+
+cat(paste(round(loss_df_print$loss,1), collapse = " & "), "\\\\\n")
+
+cat(paste(round(loss_df_print$loss_pct,2), collapse = " & "), "\\\\\n")
+
+```
+
+
+## Plots 
+
+```{r plot setup}
+
+gamma_levels <- levels(summary_df_gamma$gamma)
+gamma_cols   <- setNames(thesis_palette(length(gamma_levels)),
+                         gamma_levels)
+scale_gamma_colour <- scale_color_manual(values = gamma_cols, name = expression(gamma),
+                                         guide = guide_legend(nrow = 1))
+scale_gamma_fill   <- scale_fill_manual(values = gamma_cols, name = expression(gamma),
+                                        guide = guide_legend(nrow = 1))
+
+gop_lines <- unique(subset(summary_df_gamma, gop_years > 0)[, c("scenario", "gop_years")])
+gop_vline <- geom_vline(data = gop_lines,
+                        aes(xintercept = par_B$m_age + gop_years),
+                        linetype = "dotted", color = colors_complementary[2])
+
+cB_payout <- subset(quantiles_df_gamma, variable == "c_B" & phase == "payout")
+
+ramp <-   thesis_palette(4)
+
+```
+
+
+```{r Quantile comparison with optimal strategy}
+
+gamma_cmp <- c(2, 4)
+n_plot    <- 10000         
+seed_plot <- 999           
+q_cols    <- c("q95", "q90", "q75", "q50", "q25", "q10", "q05")
+
+get_q_pair <- function(g) {
+  p    <- modifyList(par_default, list(gamma = g, n_paths = n_plot, seed = seed_plot))
+  best <- res_gamma[[match(g, gammas)]]$best                    
+  p_bhs <- modifyList(p, as.list(best[c("k_age", "delta_x", "delta_y")]))
+
+  sim_bhs <- suppressWarnings(simulate_bhs(p_bhs))
+  sim_opt <- cec_dp(p, return_all = TRUE)$sim                   
+
+  q_bhs <- tidy_quantiles(sim_bhs, "BHS",               vars = c(cB = "c_B"))
+  q_opt <- tidy_quantiles(sim_opt, "Optimal benchmark", vars = c(cB = "c_B"))
+  rm(sim_bhs, sim_opt); gc()
+
+  d <- rbind(q_bhs, q_opt)
+  d <- d[d$phase == "payout", ]
+  out <- do.call(rbind, lapply(q_cols, function(q)
+    data.frame(age = d$age, quantile = q, value = d[[q]],
+               strategy = d$scenario, gamma = g)))
+  out
+}
+
+q_cmp <- do.call(rbind, lapply(gamma_cmp, get_q_pair))
+
+q_cmp$quantile <- factor(q_cmp$quantile, levels = q_cols,
+                         labels = paste0(as.numeric(sub("q", "", q_cols)), "%"))
+q_cmp$strategy <- factor(q_cmp$strategy, levels = c("BHS", "Optimal benchmark"))
+q_cmp$gamma_lab <- factor(paste0("gamma == ", q_cmp$gamma),
+                          levels = paste0("gamma == ", gamma_cmp))
+
+
+
+```
+
+
+```{r}
+
+gamma_med <- 2:5
+n_plot    <- 10000
+seed_plot <- 999
+
+get_median_share <- function(g) {
+  p    <- modifyList(par_default, list(gamma = g, n_paths = n_plot, seed = seed_plot))
+  best <- res_gamma[[match(g, gammas)]]$best                  # switch age and AIRs from the search
+  p_bhs <- modifyList(p, as.list(best[c("k_age", "delta_x", "delta_y")]))
+
+  sim <- suppressWarnings(simulate_bhs(p_bhs))
+  d   <- tidy_quantiles(sim, "BHS", vars = c(piB = "pi_B"))
+  rm(sim); gc()
+
+  data.frame(age = d$age, q50 = d$q50, gamma = g)
+}
+
+med_share_gamma <- do.call(rbind, lapply(gamma_med, get_median_share))
+med_share_gamma$gamma <- factor(med_share_gamma$gamma, levels = gamma_med)
+
+switch_df <- data.frame(
+  gamma = factor(gamma_med, levels = gamma_med),
+  k_age = sapply(gamma_med, function(g) res_gamma[[match(g, gammas)]]$best[["k_age"]])
+)
+
+gamma_cols <- setNames(thesis_palette(5)[2:5], gamma_med)
+
+median_share_by_gamma <- ggplot(med_share_gamma, aes(age, q50, color = gamma)) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = par_default$m_age, linetype = "dotted", color = "grey40") +
+  geom_vline(data = switch_df, aes(xintercept = k_age, color = gamma),
+             linetype = "dashed", linewidth = 0.5, alpha = 0.8, show.legend = FALSE) +
+  scale_color_manual(values = gamma_cols,
+                     labels = parse(text = paste0("gamma==", gamma_med))) +
+  scale_y_continuous(labels = label_percent()) +
+  coord_cartesian(ylim = c(0.4, 1)) +
+  labs(title    = "Median equity share by age: BHS",
+       subtitle = "By risk aversion, dashed lines mark the switch ages",
+       x = "Age", y = "Equity share", color = NULL) +
+  theme_thesis() +
+  theme(legend.position = "bottom")
+
+median_share_by_gamma
+
+ggsave(file.path("figures", "median_share_bhs_by_gamma.pdf"),
+       plot = median_share_by_gamma, width = 7, height = 4)
+```
+
+
+# Interest rate sensitivity check 
+
+```{r}
+
+library(future)
+library(future.apply)
+
+gammas <- c(2, 3, 4, 5)
+r_vals <- round(seq(0, 0.03, by = 0.005), 4)
+
+grid <- expand.grid(gamma = gammas, r = r_vals, KEEP.OUT.ATTRS = FALSE)
+
+scenarios <- list(
+  "GOP + bequest" = list()
+)
+parts <- c("summary", "quantiles", "deterministic", "paths", "bequest")
+
+run_case <- function(g, r) {
+  par_g <- modifyList(par_default, list(gamma = g, r = r))
+
+  est <- estimate_two_stage_de(par_g, n_paths = n_paths_slow,
+                               coarse_NP = 10, coarse_itermax = 30, NP = 20, itermax = 60)
+  sw  <- switch_table(par_g, est)
+  sw$gamma <- g
+  sw$r     <- r
+
+  par_g <- modifyList(par_g, est$best[c("k_age", "delta_x", "delta_y")])
+  cat(sprintf("gamma = %g, r = %.2f -> switch age %d, delta_x %.4f, delta_y %.4f\n",
+              g, r, est$best$k_age, est$best$delta_x, est$best$delta_y))
+
+  res <- lapply(names(scenarios), function(nm)
+    run_scenario(modifyList(par_g, scenarios[[nm]]), nm))
+
+  out <- setNames(lapply(parts, function(p) {
+    df <- do.call(rbind, lapply(res, `[[`, p))
+    df$gamma <- g
+    df$r     <- r
+    df
+  }), parts)
+  out$switch <- sw
+  out$best   <- est$best
+  out
+}
+
+future::plan(future::multisession,
+             workers = min(nrow(grid), parallel::detectCores() - 1))
+res_grid <- future.apply::future_mapply(
+  run_case, grid$gamma, grid$r,
+  SIMPLIFY = FALSE, future.seed = TRUE
+)
+
+collect_grid <- function(part) {
+  df <- do.call(rbind, lapply(res_grid, `[[`, part))
+  if ("scenario" %in% names(df))
+    df$scenario <- factor(df$scenario, levels = names(scenarios))
+  df$gamma <- factor(df$gamma, levels = gammas)
+  df
+}
+
+summary_df_grid       <- collect_grid("summary")
+quantiles_df_grid     <- collect_grid("quantiles")
+deterministic_df_grid <- collect_grid("deterministic")
+paths_df_grid         <- collect_grid("paths")
+bequest_df_grid       <- collect_grid("bequest")
+switch_df_grid        <- collect_grid("switch")
+
+k_opt_df_rate <- data.frame(
+  grid,
+  do.call(rbind, lapply(res_grid, function(x)
+    unlist(x$best[c("k_age", "delta_x", "delta_y", "CEC")])))
+)
+names(k_opt_df_rate)[names(k_opt_df_rate) == "k_age"] <- "k_opt"
+rownames(k_opt_df_rate) <- NULL
+k_opt_df_rate
+
+```
+```{r}
+
+library(dplyr)
+library(tidyr)
+
+fmt_row <- function(g) {
+  k_opt_df_rate %>%
+    filter(gamma == g) %>%
+    arrange(r) %>%
+    pull(k_opt) %>%
+    paste(collapse = " & ") %>%
+    paste0("Switch age $\\kappa_{\\text{age}}$ & ", ., " \\\\")
+}
+
+for (g in 2:5) cat(sprintf("%% Panel gamma = %d\n%s\n\n", g, fmt_row(g)))
+
+```
+
+
+```{r eval=FALSE, include=FALSE}
+
+seed_eval <- 999     # same seed => common random numbers
+
+get_cec   <- function(p) unname(evaluate_bhs(p)["CEC"])
+best_list <- lapply(res_grid, `[[`, "best")
+
+loss_df <- cbind(grid, CEC_BHS = NA_real_, CEC_opt = NA_real_)
+
+for (j in seq_len(nrow(grid))) {
+  p <- modifyList(par_default,
+                  list(gamma = grid$gamma[j], r = grid$r[j],
+                       n_paths = n_eval_optimal, seed = seed_eval))
+
+  # BHS: parameters chosen on the search sample, re-evaluated out of sample
+  p_bhs <- modifyList(p, best_list[[j]][c("k_age", "delta_x", "delta_y")])
+  loss_df$CEC_BHS[j] <- get_cec(p_bhs)
+
+  # Optimal benchmark (backward recursion) on the same sample size and seed
+  loss_df$CEC_opt[j] <- unname(cec_dp(p)["CEC"])
+}
+
+loss_df$loss     <- loss_df$CEC_BHS - loss_df$CEC_opt
+loss_df$loss_pct <- 100 * (1 - loss_df$CEC_BHS / loss_df$CEC_opt)
+
+
+cat("r:", paste(r_vals, collapse = " & "), "\\\\\n")
+for (g in gammas) {
+  d <- loss_df[loss_df$gamma == g, ]
+  cat("\ngamma =", g, "\n")
+  cat(paste(round(d$CEC_BHS, 1),  collapse = " & "), "\\\\\n")
+  cat(paste(round(d$CEC_opt, 1),  collapse = " & "), "\\\\\n")
+  cat(paste(round(d$loss, 1),     collapse = " & "), "\\\\\n")
+  cat(paste(round(d$loss_pct, 2), collapse = " & "), "\\\\\n")
+}
+
+```
+
+
+# i (AIR) sensitivity check 
+
+```{r message=FALSE, warning=FALSE}
+
+library(future)
+library(future.apply)
+
+gammas <- c(2, 3, 4, 5)
+i_vals <- round(seq(0, 0.04, by = 0.005), 4)
+
+grid <- expand.grid(gamma = gammas, i = i_vals, KEEP.OUT.ATTRS = FALSE)
+
+scenarios <- list(
+  "GOP + bequest" = list()
+)
+parts <- c("summary", "quantiles", "deterministic", "paths", "bequest")
+
+run_case <- function(g, i_val) {
+  par_g <- modifyList(par_default, list(gamma = g, i = i_val))
+
+  est <- estimate_two_stage_de(par_g, n_paths = n_paths_slow,
+                               coarse_NP = 10, coarse_itermax = 30, NP = 20, itermax = 60)
+  sw  <- switch_table(par_g, est)
+  sw$gamma <- g
+  sw$i     <- i_val
+
+  par_g <- modifyList(par_g, est$best[c("k_age", "delta_x", "delta_y")])
+  cat(sprintf("gamma = %g, i = %.3f -> switch age %d, delta_x %.4f, delta_y %.4f\n",
+              g, i_val, est$best$k_age, est$best$delta_x, est$best$delta_y))
+
+  res <- lapply(names(scenarios), function(nm)
+    run_scenario(modifyList(par_g, scenarios[[nm]]), nm))
+
+  out <- setNames(lapply(parts, function(p) {
+    df <- do.call(rbind, lapply(res, `[[`, p))
+    df$gamma <- g
+    df$i     <- i_val
+    df
+  }), parts)
+  out$switch <- sw
+  out$best   <- est$best
+  out
+}
+
+future::plan(future::multisession,
+             workers = min(nrow(grid), parallel::detectCores() - 1))
+res_grid <- future.apply::future_mapply(
+  run_case, grid$gamma, grid$i,
+  SIMPLIFY = FALSE, future.seed = TRUE
+)
+
+collect_grid <- function(part) {
+  df <- do.call(rbind, lapply(res_grid, `[[`, part))
+  if ("scenario" %in% names(df))
+    df$scenario <- factor(df$scenario, levels = names(scenarios))
+  df$gamma <- factor(df$gamma, levels = gammas)
+  df
+}
+
+summary_df_i       <- collect_grid("summary")
+quantiles_df_i     <- collect_grid("quantiles")
+deterministic_df_i <- collect_grid("deterministic")
+paths_df_i         <- collect_grid("paths")
+bequest_df_i       <- collect_grid("bequest")
+switch_df_i        <- collect_grid("switch")
+
+k_opt_df_i <- data.frame(
+  grid,
+  do.call(rbind, lapply(res_grid, function(x)
+    unlist(x$best[c("k_age", "delta_x", "delta_y", "CEC")])))
+)
+names(k_opt_df_i)[names(k_opt_df_i) == "k_age"] <- "k_opt"
+rownames(k_opt_df_i) <- NULL
+k_opt_df_i
+
+```
+
+```{r}
+
+seed_eval <- 999     
+
+get_cec   <- function(p) unname(evaluate_bhs(p)["CEC"])
+best_list <- lapply(res_grid, `[[`, "best")
+
+loss_df <- cbind(grid, CEC_BHS = NA_real_, CEC_opt = NA_real_)
+
+for (j in seq_len(nrow(grid))) {
+  p <- modifyList(par_default,
+                  list(gamma = grid$gamma[j], i = grid$i[j],
+                       n_paths = n_eval_optimal, seed = seed_eval))
+
+  p_bhs <- modifyList(p, best_list[[j]][c("k_age", "delta_x", "delta_y")])
+  loss_df$CEC_BHS[j] <- get_cec(p_bhs)
+
+  loss_df$CEC_opt[j] <- unname(cec_dp(p)["CEC"])
+}
+
+loss_df$loss     <- loss_df$CEC_BHS - loss_df$CEC_opt
+loss_df$loss_pct <- 100 * (1 - loss_df$CEC_BHS / loss_df$CEC_opt)
+
+
+cat("i:", paste(i_vals, collapse = " & "), "\\\\\n")
+for (g in gammas) {
+  d <- loss_df[loss_df$gamma == g, ]
+  cat("\ngamma =", g, "\n")
+  cat(paste(round(d$CEC_BHS, 1),  collapse = " & "), "\\\\\n")
+  cat(paste(round(d$CEC_opt, 1),  collapse = " & "), "\\\\\n")
+  cat(paste(round(d$loss, 1),     collapse = " & "), "\\\\\n")
+  cat(paste(round(d$loss_pct, 2), collapse = " & "), "\\\\\n")
+}
+
+```
+
+
+# Settings for the cash flow criterion 
+
+
+```{r criterion settings}
+
+unit_eval   <- 1       
+to_age_eval <- 110    
+
+sim_scale <- suppressWarnings(simulate_bhs(
+  modifyList(par_default, list(k_age = par_default$m_age, n_paths = 1000,
+                                                      delta_x = NULL, delta_y = NULL))
+))
+
+scale_level_eval <- round(median(payout_cashflow(sim_scale, to_age_eval, unit_eval)[1, ]), -1)
+scale_level_eval
+
+crit_bhs <- list(
+  K = 10 * 12, 
+  eps_drop = -0.05, 
+  inflation_annual = 0.02,
+  omega1 = 2, 
+  omega2 = 2, 
+  omega3 = 10, 
+  omega4 = 15,
+  scale_level = scale_level_eval,
+  F_target = 1.10, 
+  omega_F = 10, 
+  B_max = 0.90,
+  omega5   = 0.5,        
+  var_type = "iqr"     
+)
+
+```
+
+# Tuning AIRs in BHS strategy 
+
+## Optimizing 
+
+```{r}
+
+spec <- data.frame(gamma       = c(2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0),
+                   k_age       = k_opt_df$k_opt,
+                   scale_level = k_opt_df$CEC * par_default$dt)
+
+res <- lapply(seq_len(nrow(spec)), function(i) {
+  g <- spec$gamma[i]
+  k <- spec$k_age[i]
+  message("gamma = ", g, ", k = ", k)
+
+  par_g  <- modifyList(par_default, list(gamma = g))
+
+  est <- estimate_bhs_params_score_de(par_g, crit_bhs, ages = k,
+                                      lo = -0.04, hi = 0.08,                
+                                      lo_comb = 0, hi_comb = 0.05,      
+                                      n_paths = n_paths_search,
+                                      to_age = to_age_eval, unit = unit_eval,
+                                      sim_fun = simulate_bhs)
+  b <- est$best
+
+  p  <- modifyList(par_g, list(k_age   = b$k_age,
+                               delta_x = b$delta_x,
+                               delta_y = b$delta_y,
+                               n_paths = n_paths_eval,
+                               seed    = seed_eval))
+
+  sm <- suppressWarnings(simulate_bhs(p))
+  M  <- t(as.matrix(payout_cashflow(sm, to_age_eval, unit_eval)))
+
+  w_eval <- x_weight_at_m(p, b$k_age)
+
+  data.frame(gamma        = g,
+             k_age        = b$k_age,
+             delta_x      = b$delta_x,
+             delta_y      = b$delta_y,
+             delta_comb   = b$delta_comb,                              
+             delta_comb_eval = w_eval * b$delta_x + (1 - w_eval) * b$delta_y,  
+             x_weight_m   = b$x_weight_m,                              
+             comb_at_bound = b$comb_at_bound,                          
+             comb_at_lower = b$comb_at_lower,                          
+             delta_x_at_bound = b$delta_x_at_bound,                    
+             score_tuned  = b$score,
+             score        = score_only(sm, crit_bhs, to_age_eval, unit_eval),
+             CEC          = unname(expected_utility(sm)["CEC"]),
+             V            = cross_path_var(M, "iqr"),
+             median_start = median(M[, 1]))
+})
+tab <- do.call(rbind, res)
+rownames(tab) <- NULL
+tab
+
+```
+
+```{r}
+
+seed_bench <- 999
+
+loss_tuned <- do.call(rbind, lapply(seq_len(nrow(tab)), function(i) {
+  g <- tab$gamma[i]
+  p <- modifyList(par_default, list(gamma = g, n_paths = n_eval_optimal, seed = seed_bench))
+
+  cec_opt <- unname(cec_dp(p)[["CEC"]])
+
+  p_q <- modifyList(p, list(k_age   = tab$k_age[i],
+                            delta_x = tab$delta_x[i],
+                            delta_y = tab$delta_y[i]))
+  cec_q <- get_cec(p_q)
+
+  j <- match(g, k_opt_df$gamma)
+  p_c <- modifyList(p, list(k_age   = k_opt_df$k_opt[j],
+                            delta_x = k_opt_df$delta_x[j],
+                            delta_y = k_opt_df$delta_y[j]))
+  cec_c <- get_cec(p_c)
+
+  data.frame(gamma        = g,
+             CEC_opt      = cec_opt,
+             CEC_BHS_CEC  = cec_c,
+             CEC_BHS_Q    = cec_q,
+             loss_CEC     = cec_c - cec_opt,
+             loss_Q       = cec_q - cec_opt,
+             loss_pct_CEC = 100 * (1 - cec_c / cec_opt),
+             loss_pct_Q   = 100 * (1 - cec_q / cec_opt))
+}))
+
+loss_tuned
+
+cat(paste(sprintf("%.1f", loss_tuned$CEC_BHS_Q),  collapse = " & "), "\\\\\n")
+cat(paste(sprintf("%.1f", loss_tuned$CEC_opt),    collapse = " & "), "\\\\\n")
+cat(paste(sprintf("%.2f", loss_tuned$loss_pct_Q),     collapse = " & "), "\\\\\n")
+
+```
+
+
+```{r}
+
+w_path <- function(par, gamma, k, dx, dy, sim_fun = simulate_bhs_annuity) {
+  p <- modifyList(par, list(gamma = gamma, k_age = k,
+                            delta_x = dx, delta_y = dy,
+                            n_paths = n_paths_eval, seed = seed_eval))
+  s <- suppressWarnings(sim_fun(p))
+  j <- s$grid$j_m + 1
+  idx <- j:ncol(s$X)
+  w_t <- colMeans(s$X[, idx, drop = FALSE]) / colMeans(s$Z[, idx, drop = FALSE])
+  data.frame(gamma = gamma, k_age = k, age = s$grid$age[idx], w = w_t,
+             dc_t = w_t * dx + (1 - w_t) * dy)
+}
+
+w_all <- do.call(rbind, lapply(seq_len(nrow(tab)), function(i)
+  w_path(par_default, tab$gamma[i], tab$k_age[i], tab$delta_x[i], tab$delta_y[i])))
+
+aggregate(dc_t ~ gamma, data = w_all, FUN = range)
+
+```
+```{r}
+
+cat(paste(sprintf("%.2f", tab$delta_x * 100), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", tab$delta_y * 100), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", tab$score), collapse = " & "), "\\\\\n")
+
+```
+
+
+## Plots 
+
+```{r warning=FALSE}
+
+scen_names <- paste0("Gamma ", tab$gamma, ", switch age ", tab$k_age)
+scenarios_k <- setNames(
+  lapply(seq_len(nrow(tab)), function(j)
+    list(gamma = tab$gamma[j], k_age = tab$k_age[j],
+         delta_x = tab$delta_x[j], delta_y = tab$delta_y[j])),
+  scen_names)
+
+par_plot <- modifyList(par_default, list(n_paths = 10000))
+
+res_k <- lapply(scen_names, function(nm)
+  run_scenario(modifyList(par_plot, scenarios_k[[nm]]), nm))
+
+quantiles_k <- do.call(rbind, lapply(res_k, `[[`, "quantiles"))
+quantiles_k$scenario <- factor(quantiles_k$scenario, levels = scen_names)
+
+```
+
+
+```{r}
+
+q_cols <- c("q95", "q90", "q75", "q50", "q25", "q10", "q05")
+q_labs <- paste0(as.numeric(sub("q", "", q_cols)), "%")
+
+q_df <- subset(quantiles_k, variable == "c_B" & phase == "payout")
+
+keep_k <- tab$k_age[tab$gamma %in% c(2, 3, 4, 5)]
+q_df   <- q_df[grepl(paste0("\\b(", paste(keep_k, collapse = "|"), ")\\b"), q_df$scenario), ]
+
+to_long <- function(df, value_cols) {
+  do.call(rbind, lapply(value_cols, function(q)
+    data.frame(scenario = df$scenario, age = df$age,
+               quantile = factor(q, levels = q_cols, labels = q_labs),
+               value = df[[q]])))
+}
+q_long <- to_long(q_df, q_cols)
+
+ramp <- thesis_palette(4)
+q_style <- data.frame(
+  q     = q_labs,
+  col   = ramp[c(4, 3, 2, 1, 2, 3, 4)],
+  lty   = c("dotted", "dashed", "longdash", "solid", "longdash", "dashed", "dotted"),
+  width = c(1, 1, 1, 1.2, 1, 1, 1))
+
+gop_end <- par_plot$m_age + par_plot$tau    
+
+plot_quantiles <- function(d, title, subtitle, ylab) {
+  ggplot(d, aes(x = age, y = value, color = quantile,
+                linetype = quantile, linewidth = quantile)) +
+    geom_line() +
+    geom_vline(xintercept = gop_end, linetype = "dotted", color = "grey40") +
+    facet_wrap(~ scenario) +
+    scale_color_manual(values = setNames(q_style$col, q_style$q)) +
+    scale_linetype_manual(values = setNames(q_style$lty, q_style$q)) +
+    scale_linewidth_manual(values = setNames(q_style$width, q_style$q)) +
+    coord_cartesian(ylim = c(0, 600)) +
+    scale_y_continuous(labels = label_comma()) +
+    labs(title = title, subtitle = subtitle, x = "Age", y = ylab,
+         color = NULL, linetype = NULL, linewidth = NULL) +
+    guides(color = guide_legend(nrow = 1, keywidth = unit(2.5, "lines"))) +
+    theme_thesis() +
+    theme(legend.position = "bottom")
+}
+
+benefit_quantiles_k <- plot_quantiles(
+  q_long,
+  title    = "Total benefit by age",
+  subtitle = "Quantiles of simulated benefit, by switch age (annuity rates tuned to Q(d))",
+  ylab     = "Benefit per year (DKK 1,000)")
+benefit_quantiles_k
+
+q_df$scenario <- factor(q_df$scenario, levels = unique(q_df$scenario[order(match(
+  as.numeric(gsub("\\D", "", q_df$scenario)), keep_k))]))
+
+q_pv <- do.call(rbind, lapply(split(q_df, q_df$scenario), function(d) {
+  d <- d[order(d$age), ]
+  d[, q_cols] <- inflation_discount(as.matrix(d[, q_cols]),
+                                    inflation_annual = 0.02, dt = 1)   # yearly rows
+  d
+}))
+q_pv_long <- to_long(q_pv, q_cols)
+
+benefit_quantiles_k_pv <- plot_quantiles(
+  q_pv_long,
+  title    = "Present value of total benefit by age",
+  subtitle = "Quantiles of simulated benefit, discounted at 2% annual inflation",
+  ylab     = "Benefit per year (DKK 1,000, present value)")
+benefit_quantiles_k_pv
+
+
+```
+```{r}
+
+pv_cols <- c("q25", "q50", "q75", "mean")
+
+q_pv <- do.call(rbind, lapply(split(q_df, q_df$scenario), function(d) {
+  d <- d[order(d$age), ]
+  d[, pv_cols] <- inflation_discount(as.matrix(d[, pv_cols]),
+                                     inflation_annual = 0.02, dt = 1)
+  d
+}))
+q_pv$scenario <- factor(q_pv$scenario, levels = scen_names)
+q_pv$iqr <- q_pv$q75 - q_pv$q25
+
+# One colour per switch age
+sw_cols <- setNames(thesis_palette(length(scen_names)),
+  scen_names)
+
+plot_by_switch <- function(d, yvar, title, subtitle, ylab) {
+  ggplot(d, aes(x = age, y = .data[[yvar]], color = scenario)) +
+    geom_line(linewidth = 1) +
+    geom_vline(xintercept = gop_end, linetype = "dotted", color = "grey40") +
+    scale_color_manual(values = sw_cols) +
+    scale_y_continuous(labels = label_comma()) +
+    labs(title = title, subtitle = subtitle, x = "Age", y = ylab, color = NULL) +
+    theme_thesis() +
+    theme(legend.position = "bottom")
+}
+
+median_plot_pv <- plot_by_switch(
+  q_pv, "q50",
+  title    = "Present value of median benefit by age",
+  subtitle = "Median of simulated benefit, discounted at 2% annual inflation, by switch age",
+  ylab     = "Benefit per year (DKK 1,000, present value)")
+
+mean_plot_pv <- plot_by_switch(
+  q_pv, "mean",
+  title    = "Present value of mean benefit by age",
+  subtitle = "Mean of simulated benefit, discounted at 2% annual inflation, by switch age",
+  ylab     = "Benefit per year (DKK 1,000, present value)")
+
+spread_plot_pv <- plot_by_switch(
+  q_pv, "iqr",
+  title    = "Present value of cross-path variation by age",
+  subtitle = "Interquartile range of simulated benefit, discounted at 2% annual inflation, by switch age",
+  ylab     = "Interquartile range (DKK 1,000, present value)")
+
+median_plot_pv
+mean_plot_pv
+spread_plot_pv
+
+```
+
+```{r}
+
+q_pv$iqr_rel <- q_pv$iqr / q_pv$q50
+
+q_pv$q50_start <- ave(q_pv$q50, q_pv$scenario, FUN = function(x) x[1])
+q_pv$iqr_rel_start <- q_pv$iqr / q_pv$q50_start
+
+spread_rel_plot <- plot_by_switch(
+  q_pv, "iqr_rel",
+  title    = "Relative cross-path variation of benefit by age",
+  subtitle = "Interquartile range divided by the median benefit at the same age, by switch age",
+  ylab     = "IQR / median")
+
+spread_rel_start_plot <- plot_by_switch(
+  q_pv, "iqr_rel_start",
+  title    = "Cross-path variation relative to initial benefit",
+  subtitle = "Interquartile range divided by the median benefit at retirement, by switch age",
+  ylab     = "IQR / initial median benefit")
+
+spread_rel_plot
+spread_rel_start_plot
+
+```
+
+
+## Deferral of consumption
+
+```{r}
+
+infl <- 0.0
+
+median_benefit_end_gop <- quantiles_k %>%
+  filter(variable == "c_B", phase == "payout") %>%
+  filter(parse_number(as.character(scenario)) %in% c(2, 3, 4, 5)) %>%
+  select(scenario, age, q50) %>%
+  filter(age >= 65, age <= 100) %>%
+  mutate(scenario = droplevels(factor(scenario)))
+
+pv_change <- median_benefit_end_gop %>%
+  group_by(scenario) %>%
+  arrange(age, .by_group = TRUE) %>%
+  mutate(q50_pv     = q50 / (1 + infl)^(age - min(age)),   
+         change     = q50_pv - lag(q50_pv),                
+         change_pct = 100 * change / lag(q50_pv)) %>%      
+  ungroup() %>%
+  filter(!is.na(change))
+
+pv_change_plot <- ggplot(pv_change, aes(age, change_pct, color = scenario)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_point(size = 1.8, alpha = 0.9) +
+  geom_smooth(se = FALSE)+
+  scale_color_manual(values = colors_complementary) +
+  scale_y_continuous(labels = label_number(suffix = "%")) +
+  labs(title    = "Annual change in the present value of the median benefit",
+       subtitle = "Change from one age to the next, discounted at 2% annual inflation",
+       x = "Age", y = "Change from previous age", color = NULL) +
+  theme_thesis() +
+  theme(legend.position = "bottom")
+
+pv_change_plot
+
+```
+```{r}
+
+pv_bar_plot <- ggplot(pv_change, aes(age, change_pct, fill = change_pct < 0)) +
+  geom_col(width = 0.8) +
+  facet_wrap(~ scenario) +
+  scale_fill_manual(values = c("FALSE" = colors_complementary[1],
+                               "TRUE"  = colors_complementary[3]),
+                    labels = c("Increase", "Decrease")) +
+  scale_y_continuous(labels = label_number(suffix = "%")) +
+  labs(title    = "Annual change in the present value of the median benefit",
+       subtitle = "Change from one age to the next, discounted at 2% annual inflation",
+       x = "Age", y = "Change from previous age", fill = NULL) +
+  theme_thesis() +
+  theme(legend.position = "bottom")
+
+pv_bar_plot
+
+```
+
+
+# Evaluation of CEC optimized BHS 
+
+```{r BHS CEC evaluate}
+
+crit_cs <- crit_bhs[setdiff(names(crit_bhs), c("omega5", "var_type"))]
+
+infl    <- if (is.null(crit_bhs$inflation_annual)) 0.02 else crit_bhs$inflation_annual
+
+eval_sim <- function(sim) {
+  cf   <- payout_cashflow(sim, to_age_eval, unit_eval)                 
+  comp <- do.call(cashflow_score_components, c(list(cashflow = cf, dt = sim$par$dt), crit_cs))
+  D    <- t(inflation_discount(cf, infl, sim$par$dt))                  
+  V    <- cross_path_var(D, "iqr", step = round(1 / sim$par$dt))
+  omega5 <- if (is.null(crit_bhs$omega5)) 0 else crit_bhs$omega5
+  c(comp, V = V, score_pen = unname(comp["score"]) - omega5 * V,
+    median_start = median(cf[1, ]),
+    CEC = unname(expected_utility(sim)["CEC"]))
+}
+
+seed_eval    <- par_default$seed          
+
+bhs_cec_sims <- lapply(seq_len(nrow(k_opt_df)), function(i) {
+  p <- modifyList(par_default, list(gamma   = k_opt_df$gamma[i],
+                                    n_paths = n_paths_eval,
+                                    seed    = seed_eval,
+                                    k_age   = k_opt_df$k_opt[i],
+                                    delta_x = k_opt_df$delta_x[i],
+                                    delta_y = k_opt_df$delta_y[i]))
+  suppressWarnings(simulate_bhs(p))
+})
+
+res_bhs_cec <- do.call(rbind, lapply(seq_along(bhs_cec_sims), function(i) {
+  data.frame(gamma    = k_opt_df$gamma[i],
+             strategy = "BHS CEC-optimized",
+             t(eval_sim(bhs_cec_sims[[i]])))
+}))
+res_bhs_cec
+
+```
+
+
+```{r dp-vs-bhs}
+
+res_bhs <- do.call(rbind, lapply(seq_len(nrow(tab)), function(i) {
+  p <- modifyList(par_default, list(gamma = tab$gamma[i], n_paths = n_paths_eval,
+                                    seed = seed_eval, k_age = tab$k_age[i],
+                                    delta_x = tab$delta_x[i], delta_y = tab$delta_y[i]))
+  data.frame(gamma = tab$gamma[i], strategy = "BHS tuned",
+             t(eval_sim(suppressWarnings(simulate_bhs(p)))))
+}))
+
+results <- bind_rows(res_bhs_cec, res_bhs) |> arrange(gamma, strategy)
+results |>
+  select(gamma, strategy, score, score_pen, E_d, F_K, R_K, L_eps, P_K, V, median_start, CEC) |>
+  mutate(across(where(is.numeric) & !gamma, ~ round(.x, 3)))
+
+gain_tab <- results %>%
+  select(gamma, strategy, score_pen, V) %>%
+  pivot_wider(names_from = strategy,
+              values_from = c(score_pen, V),
+              names_glue = "{.value}_{strategy}") %>%
+  rename(bhs = `score_pen_BHS tuned`, opt = `score_pen_BHS CEC-optimized`,
+         V_bhs = `V_BHS tuned`,       V_opt = `V_BHS CEC-optimized`) %>%
+  mutate(
+    diff     = bhs - opt,                    
+    diff_pct = 100 * diff / abs(opt)
+  )
+
+gain_tab
+
+```
+```{r}
+
+cat(paste(sprintf("%.2f", res_bhs_cec$score_pen), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", gain_tab$diff), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.1f", gain_tab$diff_pct), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", gain_tab$V_bhs), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", gain_tab$V_opt), collapse = " & "), "\\\\\n")
+
+```
+
+
+# Plots for comparing methods 
+
+```{r plots in use message=FALSE, warning=FALSE}
+
+gammas_plot <- c(2, 4)
+tab_plot    <- tab       |> filter(gamma %in% gammas_plot)   # Q-optimized BHS
+kopt_plot   <- k_opt_df  |> filter(gamma %in% gammas_plot)   # CEC-optimized BHS
+
+sim_bhs <- function(g, k, dx, dy) {
+  p <- modifyList(par_default, list(gamma = g, n_paths = n_paths_eval, seed = seed_eval,
+                                    k_age = k, delta_x = dx, delta_y = dy))
+  suppressWarnings(simulate_bhs(p))
+}
+
+kopt_plot <- kopt_plot %>%
+  rename(k_age = k_opt)
+
+bhs_q_sims   <- lapply(seq_len(nrow(tab_plot)), function(i)
+  sim_bhs(tab_plot$gamma[i], tab_plot$k_age[i], tab_plot$delta_x[i], tab_plot$delta_y[i]))
+bhs_cec_sims <- lapply(seq_len(nrow(kopt_plot)), function(i)
+  sim_bhs(kopt_plot$gamma[i], kopt_plot$k_age[i], kopt_plot$delta_x[i], kopt_plot$delta_y[i]))
+
+vars_plot <- c(cB = "c_B", piB = "pi_B")
+
+lab_q   <- "BHS Q-optimized"
+lab_cec <- "BHS CEC-optimized"
+
+quant <- bind_rows(lapply(gammas_plot, function(g) {
+  iq <- which(tab_plot$gamma == g)
+  ic <- which(kopt_plot$gamma == g)
+  bind_rows(
+    tidy_quantiles(bhs_cec_sims[[ic]], lab_cec, vars = vars_plot),
+    tidy_quantiles(bhs_q_sims[[iq]],   lab_q,   vars = vars_plot)
+  ) |> mutate(gamma = g)
+}))
+
+gop_end    <- par_default$m_age + par_default$tau
+strat_cols <- setNames(thesis_palette(5)[c(2, 5)], c(lab_cec, lab_q))
+
+lab_tab <- tab_plot |>
+  arrange(gamma) |>
+  mutate(txt = paste0("gamma==", gamma, "*','~kappa==", k_age),
+         gamma_kappa = factor(txt, levels = txt)) |>
+  select(gamma, gamma_kappa)
+
+quant <- quant |> left_join(lab_tab, by = "gamma")
+
+med_benefit <- quant |>
+  filter(variable == "c_B", phase == "payout") |>
+  group_by(gamma, scenario) |>
+  arrange(age, .by_group = TRUE) |>
+  mutate(q50_pv = q50 / (1 + infl)^(row_number() - 1)) |>
+  ungroup()
+
+med_share <- quant |> filter(variable == "pi_B")
+
+median_benefit_bhs <- ggplot(med_benefit, aes(age, q50_pv, color = scenario)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = gop_end, linetype = "dotted", color = "grey40") +
+  facet_wrap(~ gamma_kappa, labeller = label_parsed) +
+  scale_color_manual(values = strat_cols) +
+  scale_y_continuous(labels = label_comma()) +
+  labs(title    = "Present value of median benefit by age",
+       subtitle = "BHS tuned to CEC versus BHS tuned to the cash flow criterion, by risk aversion",
+       x = "Age", y = "Benefit per year (DKK 1,000, present value)", color = NULL) +
+  theme_thesis() +
+  theme(legend.position = "bottom")
+
+median_share_bhs <- ggplot(med_share, aes(age, q50, color = scenario)) +
+  geom_line(linewidth = 0.7) +
+  geom_vline(xintercept = par_default$m_age, linetype = "dotted", color = "grey40") +
+  facet_wrap(~ gamma_kappa, labeller = label_parsed) +
+  scale_color_manual(values = strat_cols) +
+  scale_y_continuous(labels = label_percent(), limits = c(0.15, 1)) +
+  labs(title    = "Median equity share by age",
+       subtitle = "Equity share of the account, BHS tuned to CEC versus BHS tuned to the cash flow criterion",
+       x = "Age", y = "Equity share", color = NULL) +
+  theme_thesis() +
+  theme(legend.position = "bottom")
+
+median_benefit_bhs
+median_share_bhs
+
+plots <- list(median_benefit_bhs = median_benefit_bhs,
+              median_share_bhs   = median_share_bhs)
+
+for (name in names(plots)) {
+  ggsave(file.path("figures", paste0(name, ".pdf")),
+         plot = plots[[name]], width = 7, height = 3.5, device = "pdf")
+}
+
+```
+
+```{r}
+
+gamma_levels <- sort(unique(med_share$gamma))
+gamma_cols   <- setNames(thesis_palette(length(gamma_levels)),
+  gamma_levels)
+
+med_share <- med_share |>
+  mutate(gamma_f = factor(gamma, levels = gamma_levels),
+         scenario = factor(scenario, levels = c(lab_cec, lab_q)))
+
+median_share_bhs <- ggplot(med_share,
+                           aes(age, q50, color = gamma_f, linetype = scenario,
+                               group = interaction(gamma_f, scenario))) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = par_default$m_age, linetype = "dotted", color = "grey40") +
+  scale_color_manual(values = gamma_cols,
+                     labels = function(x) parse(text = paste0("gamma==", x))) +
+  scale_linetype_manual(values = setNames(c("dashed", "solid"), c(lab_cec, lab_q))) +
+  scale_y_continuous(labels = label_percent(), limits = c(0, 1)) +
+  labs(title    = "Median equity share by age",
+       subtitle = "Equity share of the account, BHS tuned to CEC versus BHS tuned to the cash flow criterion",
+       x = "Age", y = "Equity share", color = NULL, linetype = NULL) +
+  theme_thesis() +
+  theme(legend.position = "bottom")
+
+median_share_bhs
+
+```
+
+
+```{r}
+
+q_cols <- c("q50", "q25", "q10", "q05")
+lab_q   <- "BHS Q-optimized"
+lab_cec <- "BHS CEC-optimized"
+
+get_q <- function(sim, strategy, g) {
+  d <- tidy_quantiles(sim, strategy, vars = c(cB = "c_B"))
+  d <- d[d$phase == "payout", ]
+  do.call(rbind, lapply(q_cols, function(q)
+    data.frame(age = d$age, quantile = q, value = d[[q]],
+               strategy = strategy, gamma = g)))
+}
+
+gamma_sel <- c(2, 4)
+
+q_cmp <- rbind(
+  do.call(rbind, lapply(which(kopt_plot$gamma %in% gamma_sel), function(i)
+    get_q(bhs_cec_sims[[i]], lab_cec, kopt_plot$gamma[i]))),
+  do.call(rbind, lapply(which(tab_plot$gamma %in% gamma_sel), function(i)
+    get_q(bhs_q_sims[[i]], lab_q, tab_plot$gamma[i])))
+)
+
+q_cmp$quantile <- factor(q_cmp$quantile, levels = q_cols,
+                         labels = paste0(as.numeric(sub("q", "", q_cols)), "%"))
+q_cmp$strategy <- factor(q_cmp$strategy, levels = c(lab_cec, lab_q))
+q_cmp$gamma_lab <- factor(paste0("gamma == ", q_cmp$gamma),
+                          levels = paste0("gamma == ", gamma_sel))
+
+ramp <- thesis_palette(4)
+
+q_style <- data.frame(
+  q     = c("95%", "90%", "75%", "50%", "25%", "10%", "5%"),
+  col   = ramp[c(2, 2, 3, 4, 3, 2, 2)],
+  lty   = c("dotted", "dashed", "longdash", "solid", "longdash", "dashed", "dotted"),
+  width = rep(0.7, 7))
+
+gop_age <- par_default$m_age + par_default$tau
+
+benefit_quantiles_bhs <- ggplot(q_cmp,
+                                aes(x = age, y = value, color = quantile,
+                                    linetype = quantile, linewidth = quantile)) +
+  geom_line() +
+  geom_vline(xintercept = gop_age, linetype = "dotted", color = colors_complementary[1]) +
+  facet_grid(gamma_lab ~ strategy,
+             labeller = labeller(gamma_lab = label_parsed, .default = label_value)) +
+  scale_color_manual(values = setNames(q_style$col, q_style$q)) +
+  scale_linetype_manual(values = setNames(q_style$lty, q_style$q)) +
+  scale_linewidth_manual(values = setNames(q_style$width, q_style$q)) +
+  scale_y_continuous(labels = label_comma()) +
+  coord_cartesian(ylim = c(0, 400)) +
+  labs(title = "Total benefit by age: BHS tuned to CEC and to the cash flow criterion",
+       subtitle = "Lower quantiles of simulated benefit",
+       x = "Age", y = "Benefit per year (DKK 1,000)",
+       color = NULL, linetype = NULL, linewidth = NULL) +
+  guides(color = guide_legend(nrow = 1, keywidth = unit(2.5, "lines"))) +
+  theme_thesis()
+
+benefit_quantiles_bhs
+
+ggsave(file.path("figures", "benefit_quantiles_bhs_q_vs_cec.pdf"),
+       plot = benefit_quantiles_bhs, width = 7, height = 5)
+
+```
+```{r}
+
+library(dplyr)
+library(tidyr)
+
+growth <- q_cmp %>%
+  group_by(strategy, gamma, quantile) %>%
+  summarise(growth = exp(coef(lm(log(value) ~ age))[["age"]]) - 1, .groups = "drop") %>%
+  mutate(growth = round(100 * growth, 2)) %>%
+  pivot_wider(names_from = quantile, values_from = growth)
+
+growth
+
+```
+
+
+```{r}
+
+q_cols_share <- c("q95", "q90", "q75", "q50", "q25", "q10", "q05")
+
+q_share <- quant |>
+  filter(variable == "pi_B") |>
+  select(age, gamma, scenario, all_of(q_cols_share)) |>
+  pivot_longer(all_of(q_cols_share), names_to = "quantile", values_to = "value") |>
+  mutate(quantile  = factor(quantile, levels = q_cols_share,
+                            labels = paste0(as.numeric(sub("q", "", q_cols_share)), "%")),
+         strategy  = factor(scenario, levels = c(lab_cec, lab_q)),
+         gamma_lab = factor(paste0("gamma == ", gamma),
+                            levels = paste0("gamma == ", gamma_sel)))
+
+share_quantiles_bhs <- ggplot(q_share,
+                              aes(x = age, y = value, color = quantile,
+                                  linetype = quantile, linewidth = quantile)) +
+  geom_line() +
+  geom_vline(xintercept = par_default$m_age, linetype = "dotted",
+             color = colors_complementary[1]) +
+  facet_grid(gamma_lab ~ strategy,
+             labeller = labeller(gamma_lab = label_parsed, .default = label_value)) +
+  scale_color_manual(values = setNames(q_style$col, q_style$q)) +
+  scale_linetype_manual(values = setNames(q_style$lty, q_style$q)) +
+  scale_linewidth_manual(values = setNames(q_style$width, q_style$q)) +
+  scale_y_continuous(labels = label_percent(),
+                   breaks = seq(0, 1, by = 0.25)) +
+  coord_cartesian(ylim = c(0, 1.1)) +
+  labs(title = "Equity share by age: BHS tuned to CEC and to the cash flow criterion",
+       subtitle = "Quantiles of simulated equity share",
+       x = "Age", y = "Equity share",
+       color = NULL, linetype = NULL, linewidth = NULL) +
+  guides(color = guide_legend(nrow = 1, keywidth = unit(2.5, "lines"))) +
+  theme_thesis()
+
+share_quantiles_bhs
+
+ggsave(file.path("figures", "share_quantiles_bhs_q_vs_cec.pdf"),
+       plot = share_quantiles_bhs, width = 7, height = 5)
+
+```
+
+
+
+# Tuning the savings-only BHS 
+
+```{r}
+
+spec <- data.frame(gamma       = c(2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0),
+                   k_age       = k_opt_df$k_opt,
+                   scale_level = k_opt_df$CEC * par_default$dt)
+
+res_ann <- lapply(seq_len(nrow(spec)), function(i) {
+  g <- spec$gamma[i]
+  k <- spec$k_age[i]
+  message("gamma = ", g, ", k = ", k)
+
+  par_g  <- modifyList(par_default, list(gamma = g))
+
+  est <- estimate_bhs_params_score_de(par_g, crit_bhs, ages = k,
+                                      lo = -0.04, hi = 0.08,
+                                      lo_comb = 0, hi_comb = 0.05,
+                                      n_paths = n_paths_search,
+                                      to_age = to_age_eval, unit = unit_eval,
+                                      sim_fun = simulate_bhs_annuity)
+  b <- est$best
+
+  p  <- modifyList(par_g, list(k_age   = b$k_age,
+                               delta_x = b$delta_x,
+                               delta_y = b$delta_y,
+                               n_paths = n_paths_eval,
+                               seed    = seed_eval))
+
+  sm <- suppressWarnings(simulate_bhs_annuity(p))
+  M  <- t(as.matrix(payout_cashflow(sm, to_age_eval, unit_eval)))
+
+  w_eval <- x_weight_at_m(p, b$k_age, sim_fun = simulate_bhs_annuity)
+
+  data.frame(gamma            = g,
+             k_age            = b$k_age,
+             delta_x          = b$delta_x,
+             delta_y          = b$delta_y,
+             delta_comb       = b$delta_comb,
+             delta_comb_eval  = w_eval * b$delta_x + (1 - w_eval) * b$delta_y,
+             x_weight_m       = b$x_weight_m,
+             comb_at_bound    = b$comb_at_bound,
+             comb_at_lower    = b$comb_at_lower,
+             delta_x_at_bound = b$delta_x_at_bound,
+             score_tuned      = b$score,
+             score            = score_only(sm, crit_bhs, to_age_eval, unit_eval),
+             CEC              = unname(expected_utility(sm)["CEC"]),
+             V                = cross_path_var(M, "iqr"),
+             median_start     = median(M[, 1]))
+})
+tab_ann <- do.call(rbind, res_ann)
+rownames(tab_ann) <- NULL
+tab_ann
+
+```
+
+```{r}
+
+cat(paste(sprintf("%.0f", tab_ann$k_age), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", tab_ann$delta_x*100), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", tab_ann$delta_y*100), collapse = " & "), "\\\\\n")
+
+```
+
+
+
+```{r}
+
+seed_bench <- 999
+
+loss_ann <- do.call(rbind, lapply(seq_len(nrow(tab_ann)), function(i) {
+  g <- tab_ann$gamma[i]
+  p <- modifyList(par_default, list(gamma   = g,
+                                    n_paths = n_eval_optimal,
+                                    seed    = seed_bench,
+                                    k_age   = tab_ann$k_age[i],
+                                    delta_x = tab_ann$delta_x[i],
+                                    delta_y = tab_ann$delta_y[i]))
+
+  cec_ann <- unname(expected_utility(suppressWarnings(simulate_bhs_annuity(p)))[["CEC"]])
+  cec_opt <- loss_tuned$CEC_opt[match(g, loss_tuned$gamma)]
+
+  data.frame(gamma        = g,
+             CEC_opt      = cec_opt,
+             CEC_BHS_ann  = cec_ann,
+             loss_ann     = cec_ann - cec_opt,
+             loss_pct_ann = 100 * (1 - cec_ann / cec_opt))
+}))
+
+loss_ann
+
+cat(paste(sprintf("%.1f", loss_ann$CEC_BHS_ann),  collapse = " & "), "\\\\\n")
+cat(paste(sprintf("%.1f", loss_ann$CEC_opt),  collapse = " & "), "\\\\\n")
+cat(paste(sprintf("%.2f", loss_ann$loss_pct_ann),  collapse = " & "), "\\\\\n")
+
+
+```
+
+
+```{r}
+
+library(ggplot2); library(scales); library(dplyr)
+
+infl <- 0.02
+best <- tab_ann
+
+ann_sims <- lapply(seq_len(nrow(best)), function(i) {
+  p <- modifyList(par_default, list(n_paths = n_paths_eval, seed = seed_eval,
+                                    k_age   = best$k_age[i],
+                                    delta_x = best$delta_x[i],
+                                    delta_y = best$delta_y[i]))
+  suppressWarnings(simulate_bhs_annuity(p))
+})
+labs <- paste0("Switch age ", best$k_age, " (γ = ", best$gamma, ")")
+
+med <- bind_rows(lapply(seq_len(nrow(best)), function(i)
+  tidy_quantiles(ann_sims[[i]], labs[i], vars = c(cB = "c_B")))) |>
+  filter(phase == "payout") |>
+  group_by(scenario) |>
+  arrange(age, .by_group = TRUE) |>
+  mutate(q50_pv = q50 / (1 + infl)^(row_number() - 1)) |>
+  ungroup() |>
+  mutate(scenario = factor(scenario, levels = labs))
+sw_cols <- setNames(thesis_palette(nrow(best)),
+  levels(med$scenario))
+gop_end <- par_default$m_age + par_default$tau
+
+plot_median <- function(yvar, title, subtitle, ylab)
+  ggplot(med, aes(age, .data[[yvar]], color = scenario)) +
+    geom_line(linewidth = 1) +
+    geom_vline(xintercept = gop_end, linetype = "dotted", color = "grey40") +
+    scale_color_manual(values = sw_cols) +
+    scale_y_continuous(labels = label_comma()) +
+    labs(title = title, subtitle = subtitle, x = "Age", y = ylab, color = NULL) +
+    theme_thesis()
+
+median_pv_plot <- plot_median("q50_pv",
+  "Present value of median benefit by age",
+  "Annuity payout with tuned assumed interest rates, discounted at 2% annual inflation",
+  "Benefit per year (DKK 1,000, present value)")
+
+median_nominal_plot <- plot_median("q50",
+  "Median benefit by age",
+  "Annuity payout with tuned assumed interest rates, by switch age",
+  "Benefit per year (DKK 1,000)")
+
+median_pv_plot
+median_nominal_plot
+
+```
+
+
+# Comparison of full BHS and savings-only BHS 
+
+```{r}
+
+gop_end <- par_default$m_age + par_default$tau
+strat_names <- c("Full BHS", "Savings-only BHS")
+strat_cols <- setNames(thesis_palette(length(strat_names)), strat_names)
+
+sim_one <- function(row, sim_fun) {
+  p <- modifyList(par_default, list(gamma = row$gamma, k_age = row$k_age,
+                                    delta_x = row$delta_x, delta_y = row$delta_y,
+                                    n_paths = n_paths_eval, seed = seed_eval))
+  suppressWarnings(sim_fun(p))
+}
+
+bench <- bind_rows(lapply(tab$gamma, function(g) {
+  rb <- tab[tab$gamma == g, ]
+  ra <- tab_ann[tab_ann$gamma == g, ]
+  bind_rows(
+    tidy_quantiles(sim_one(rb, simulate_bhs),         strat_names[1], vars = c(cB = "c_B")),
+    tidy_quantiles(sim_one(ra, simulate_bhs_annuity), strat_names[2], vars = c(cB = "c_B"))
+  ) |> mutate(gamma = g)
+}))
+
+```
+
+
+```{r}
+
+med <- bench |>
+  filter(phase == "payout", age <= to_age_eval) |>
+  group_by(gamma, scenario) |>
+  arrange(age, .by_group = TRUE) |>
+  mutate(median_pv = q50 / (1 + infl)^(row_number() - 1)) |>
+  ungroup() |>
+  transmute(gamma, strategy = factor(scenario, levels = strat_names),
+            age, median = q50, median_pv)
+
+gammas_plot <- c(2, 3, 4, 5)
+
+med_plot <- bench |>
+  filter(phase == "payout", age <= to_age_eval, gamma %in% gammas_plot) |>
+  transmute(gamma, strategy = factor(scenario, levels = strat_names),
+            age, median = q50)
+
+sw_lab <- tab |>
+  filter(gamma %in% gammas_plot) |>
+  arrange(gamma) |>
+  mutate(txt = paste0("gamma==", gamma, "*','~kappa[\"age\"]==", k_age)) |>
+  select(gamma, txt)
+
+med_diff <- med_plot |>
+  select(gamma, strategy, age, median) |>
+  pivot_wider(names_from = strategy, values_from = median) |>
+  mutate(difference = .data[[strat_names[2]]] - .data[[strat_names[1]]]) |>
+  left_join(sw_lab, by = "gamma") |>
+  mutate(txt = factor(txt, levels = sw_lab$txt))
+
+median_diff_plot <- ggplot(med_diff, aes(age, difference, color = txt)) +
+  geom_line(linewidth = 0.7) +
+  geom_vline(xintercept = gop_end, linetype = "dotted", color = "grey40") +
+  scale_color_manual(values = rev(thesis_palette(length(gammas_plot))),
+                     labels = function(x) parse(text = x)) +
+  scale_y_continuous(labels = label_comma()) +
+  labs(title    = "Difference in median benefit by age",
+       subtitle = "Nominal gain in median benefit from savings-only BHS over full BHS",
+       x = "Age", y = "Difference (DKK 1,000)", color = NULL) +
+  theme_thesis()
+
+median_diff_plot
+
+ggsave(file.path("figures", "median_diff_plot.pdf"),
+       plot = median_diff_plot, width = 7, height = 3.5)
+
+```
+
+```{r}
+
+col_full     <- colors_primary[1]
+col_savings  <- colors_complementary[1]
+col_vlines   <- "grey40"    # dotted line at the end of the guarantee period
+col_zero     <- "grey40" 
+
+lab_levels <- "Median benefit (DKK 1,000)"
+lab_diff   <- "Savings-only minus full BHS (DKK 1,000)"
+
+gammas_keep <- c(2, 3, 4, 5)
+
+med_levels <- med |>
+  filter(gamma %in% gammas_keep) |>
+  mutate(txt = factor(paste0("gamma == ", gamma),
+                      levels = paste0("gamma == ", gammas_keep)))
+
+lv <- med_levels |>
+  filter(age >= 70, age <= 100) |>
+  mutate(measure = lab_levels)
+
+dd <- lv |>
+  select(gamma, txt, age, strategy, median) |>
+  pivot_wider(names_from = strategy, values_from = median) |>
+  mutate(difference = .data[[strat_names[2]]] - .data[[strat_names[1]]],
+         sign       = ifelse(difference >= 0, "pos", "neg"),
+         measure    = lab_diff)
+
+strat_cols <- setNames(c(col_full, col_savings), strat_names)
+
+p_lv <- ggplot(lv, aes(age, median, color = strategy, linetype = strategy)) +
+  geom_line(linewidth = 0.7) +
+  geom_vline(xintercept = gop_end, linetype = "dotted", color = col_vlines) +
+  facet_wrap(~ txt, ncol = 1, scales = "fixed", labeller = label_parsed) +
+  scale_color_manual(values = strat_cols, breaks = strat_names) +
+  scale_linetype_manual(values = setNames(c("solid", "solid"), strat_names),
+                        breaks = strat_names) +
+  scale_y_continuous(labels = label_comma()) +
+  labs(subtitle = "Median benefit", x = "Age", y = "DKK 1,000",
+       color = NULL, linetype = NULL) +
+  theme_thesis()
+
+p_dd <- ggplot(dd, aes(age, difference, fill = sign)) +
+  geom_col(width = 0.8, show.legend = FALSE) +
+  geom_hline(yintercept = 0, color = col_zero) +
+  geom_vline(xintercept = gop_end, linetype = "dotted", color = col_vlines) +
+  facet_wrap(~ txt, ncol = 1, scales = "fixed", labeller = label_parsed) +
+  scale_fill_manual(values = c(pos = col_savings, neg = col_full)) +
+  scale_y_continuous(labels = label_comma()) +
+  labs(subtitle = "Savings-only minus full BHS", x = "Age", y = NULL) +
+  theme_thesis()
+
+median_levels_plot <- (p_lv | p_dd) +
+  plot_layout(guides = "collect") +
+  plot_annotation(title = "Median benefit by age, nominal (DKK 1,000)",
+                  theme = theme_thesis()) &
+  theme_thesis() &
+  theme(legend.position = "bottom")
+
+median_levels_plot
+
+ggsave(file.path("figures", "median_levels_plot.pdf"),
+       plot = median_levels_plot, width = 7, height = 9)
+
+
+```
+
+
+```{r}
+
+library(dplyr)
+
+strat_names <- c("Full BHS", "Savings-only BHS")
+
+crit_cs   <- crit_bhs[setdiff(names(crit_bhs), c("omega5", "var_type"))]
+crit_infl <- if (is.null(crit_bhs$inflation_annual)) 0.02 else crit_bhs$inflation_annual
+crit_vt   <- if (is.null(crit_bhs$var_type)) "iqr" else crit_bhs$var_type   # same as in tuning
+w <- function(n, d) if (is.null(crit_bhs[[n]])) d else crit_bhs[[n]]        # weight or default
+
+eval_sim <- function(sim) {
+  cf   <- payout_cashflow(sim, to_age_eval, unit_eval)                       # months x paths
+  comp <- do.call(cashflow_score_components, c(list(cashflow = cf, dt = sim$par$dt), crit_cs))
+  D    <- t(inflation_discount(cf, crit_infl, sim$par$dt))                   # paths x months
+  V    <- cross_path_var(D, crit_vt, step = round(1 / sim$par$dt))
+  c(comp, V = V, score_pen = unname(comp["score"]) - w("omega5", 0) * V,
+    median_start = median(cf[1, ]), CEC = unname(expected_utility(sim)["CEC"]))
+}
+
+sim_one <- function(row, sim_fun) {
+  p <- modifyList(par_default, list(gamma = row$gamma, k_age = row$k_age,
+                                    delta_x = row$delta_x, delta_y = row$delta_y,
+                                    n_paths = n_paths_eval, seed = seed_eval))
+  suppressWarnings(sim_fun(p))
+}
+
+crit_tab <- bind_rows(lapply(seq_len(nrow(tab)), function(i) {
+  g <- tab$gamma[i]
+  bind_rows(
+    data.frame(gamma = g, strategy = strat_names[1],
+               t(eval_sim(sim_one(tab[i, ], simulate_bhs)))),
+    data.frame(gamma = g, strategy = strat_names[2],
+               t(eval_sim(sim_one(tab_ann[tab_ann$gamma == g, ], simulate_bhs_annuity)))))
+})) |>
+  mutate(strategy = factor(strategy, levels = strat_names))
+
+crit_tab |>
+  select(gamma, strategy, score_pen, score, V, E_d, F_K, R_K, L_eps, P_K, median_start, CEC) |>
+  mutate(across(where(is.numeric) & !gamma, ~ round(.x, 3)))
+
+gain_tab <- crit_tab |>
+  select(gamma, strategy, score_pen, V) |>
+  mutate(strategy = c("Full BHS" = "full", "Savings-only BHS" = "sav")[as.character(strategy)]) |>
+  pivot_wider(names_from = strategy, values_from = c(score_pen, V),
+              names_glue = "{.value}_{strategy}") |>
+  mutate(gain_score_pen = score_pen_sav - score_pen_full,
+         gain_V         = V_sav - V_full) |>
+  select(gamma, score_pen_full, score_pen_sav, gain_score_pen,
+         V_full, V_sav, gain_V)
+
+gain_tab |> mutate(across(-gamma, ~ round(.x, 3)))
+
+```
+
+```{r}
+
+cat(paste(sprintf("%.2f", gain_tab$score_pen_sav), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", gain_tab$score_pen_full), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", gain_tab$gain_score_pen), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", gain_tab$V_sav), collapse = " & "), "\\\\\n")
+
+cat(paste(sprintf("%.2f", gain_tab$V_full), collapse = " & "), "\\\\\n")
+
+```
+
+
+
+# A practical strategy for Livsvarig pension  
+
+## Optimizing switch age via CEC
+
+```{r warning=FALSE}
+
+prem_raw <- read_excel("Premiums per age.xlsx", sheet = "Data for R")
+prem_tab <- data.frame(age = prem_raw$Age,
+                       kr  = prem_raw[["Avg contribution, selected basis (kr.)"]])
+
+prem_tab$tdkk <- prem_tab$kr / 1000
+p_fun <- premium_profile(prem_tab$age, prem_tab$tdkk)
+
+cases <- expand.grid(age0 = c(25, 40, 55), gamma = c(2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0))
+m_ret <- par_default$m_age
+
+run_case <- function(a0, g) {
+  par_c <- modifyList(par_default, list(age0 = a0, gamma = g, p = p_fun))
+
+  est <- if (m_ret - a0 <= 10)
+    estimate_bhs_params_de(par_c, ages = a0:m_ret, n_paths = n_paths_slow)
+  else
+    estimate_two_stage_de(par_c, n_paths = n_paths_slow)
+  b <- est$best
+
+  p_best <- modifyList(par_c, list(k_age = b$k_age, delta_x = b$delta_x, delta_y = b$delta_y,
+                                   n_paths = n_paths_eval, seed = seed_eval))
+  cec <- unname(evaluate_bhs(p_best)["CEC"])
+
+  sim <- suppressWarnings(simulate_bhs(p_best))
+  cf  <- payout_cashflow(sim)
+  median_start_step <- median(cf[1, ])
+  median_start_year <- median_start_step / p_best$dt
+
+  ages_sav <- a0:(m_ret - 1)
+  prem_yr  <- premium_rate(par_c, ages_sav)
+  data.frame(age0 = a0, gamma = g,
+             years_to_retirement = m_ret - a0,
+             k_age               = b$k_age,
+             years_before_retirement = m_ret - b$k_age,
+             share_premiums_to_Y = sum(prem_yr[ages_sav >= b$k_age]) / sum(prem_yr),
+             delta_x = b$delta_x, delta_y = b$delta_y, CEC = cec,
+            median_start_step = median_start_step,
+             median_start_year = median_start_year,
+             comb_at_bound    = b$comb_at_bound,
+             comb_at_lower    = b$comb_at_lower,
+             delta_x_at_bound = b$delta_x_at_bound)
+}
+
+future::plan(future::multisession, workers = min(nrow(cases), parallel::detectCores() - 1))
+res <- future.apply::future_mapply(run_case, cases$age0, cases$gamma,
+                                   SIMPLIFY = FALSE, future.seed = TRUE)
+tab_horizon <- do.call(rbind, res)
+
+run_dp <- FALSE
+if (run_dp) {
+  tab_horizon$CEC_opt <- mapply(function(a0, g)
+    unname(cec_dp(modifyList(par_default, list(age0 = a0, gamma = g, p = p_fun,
+                                               n_paths = n_paths_eval, seed = seed_eval)))["CEC"]),
+    tab_horizon$age0, tab_horizon$gamma)
+  tab_horizon$loss_pct <- 100 * (1 - tab_horizon$CEC / tab_horizon$CEC_opt)
+}
+
+```
+
+```{r}
+
+fmt_row <- function(x, digits) cat(paste(formatC(x, format = "f", digits = digits), collapse = " & "), "\\\\\n")
+
+for (a0 in c(25, 40, 55)) {
+  d <- tab_horizon[tab_horizon$age0 == a0, ]
+  d <- d[order(d$gamma), ]
+  cat("% Start age", a0, "\n")
+  fmt_row(d$k_age, 0)            
+  fmt_row(d$CEC, 1)              
+  cat("\n")
+}
+
+```
+
+
+```{r}
+
+tab_horizon |>
+  mutate(across(c(delta_x, delta_y, share_premiums_to_Y), ~ round(.x, 3)), CEC = round(CEC, 1))
+
+gamma_cols <- setNames(c(colors_complementary[1], colors_complementary[3]), c("2", "4"))
+
+profile_plot <- ggplot(subset(prem_tab, age < m_ret), aes(age, tdkk)) +
+  geom_step(color = colors_complementary[1], linewidth = 1) +
+  geom_vline(xintercept = c(20, 40, 60), linetype = "dotted", color = "grey40") +
+  labs(title = "Average yearly pension contribution by age",
+       subtitle = "All persons basis; dotted lines mark the three starting ages",
+       x = "Age", y = "Contribution (DKK 1,000 per year)") +
+  theme_thesis()
+
+switch_plot <- ggplot(tab_horizon, aes(years_to_retirement, years_before_retirement,
+                                       color = factor(gamma))) +
+  geom_line(linewidth = 1) + geom_point(size = 2.5) +
+  scale_color_manual(values = gamma_cols) +
+  scale_x_continuous(breaks = unique(tab_horizon$years_to_retirement)) +
+  labs(title = "Optimal switch age relative to retirement",
+       subtitle = "Years before retirement at which contributions move to the risk-free account",
+       x = "Years from start to retirement", y = "Years before retirement", color = "Gamma") +
+  theme_thesis()
+
+share_plot <- ggplot(tab_horizon, aes(years_to_retirement, share_premiums_to_Y,
+                                      color = factor(gamma))) +
+  geom_line(linewidth = 1) + geom_point(size = 2.5) +
+  scale_color_manual(values = gamma_cols) +
+  scale_x_continuous(breaks = unique(tab_horizon$years_to_retirement)) +
+  scale_y_continuous(labels = label_percent()) +
+  labs(title = "Share of premiums paid into the risk-free account",
+       x = "Years from start to retirement", y = "Share of all premiums", color = "Gamma") +
+  theme_thesis()
+
+profile_plot; switch_plot; share_plot
+
+```
+
+
+
+## Optimizing AIRs via criterion
+
+```{r}
+
+scale_level <- tab_horizon$median_start_step / 1000
+
+run_case_crit_ann <- function(a0, g, k, scale) {
+  par_c     <- modifyList(par_default, list(age0 = a0, gamma = g, p = p_fun))
+  crit_case <- modifyList(crit_bhs, list(scale_level = scale))
+
+  est_cec <- estimate_bhs_params_de(par_c, ages = k, lo = -0.04, hi = 0.08,
+                                    n_paths = n_paths_search,
+                                    sim_fun = simulate_bhs_annuity)           
+  b_cec <- est_cec$best
+
+  est <- estimate_bhs_params_score_de(par_c, crit_case, ages = k,
+                                      lo = -0.04, hi = 0.08,
+                                      lo_comb = 0, hi_comb = 0.05,
+                                      n_paths = n_paths_search,
+                                      to_age = to_age_eval, unit = unit_eval,
+                                      sim_fun = simulate_bhs_annuity)         
+  b <- est$best
+
+  eval_set <- function(dx, dy) {
+    p  <- modifyList(par_c, list(k_age = k, delta_x = dx, delta_y = dy,
+                                 n_paths = n_paths_eval, seed = seed_eval))
+    sm <- suppressWarnings(simulate_bhs_annuity(p))                          
+    M  <- t(as.matrix(payout_cashflow(sm, to_age_eval, unit_eval)))
+    data.frame(age0 = a0, gamma = g, k_age = k, delta_x = dx, delta_y = dy,
+               scale_level  = scale,
+               score        = score_only(sm, crit_case, to_age_eval, unit_eval),
+               CEC          = unname(expected_utility(sm)["CEC"]),
+               V            = cross_path_var(M, "iqr"),
+               median_start = median(M[, 1]))
+  }
+  rbind(cbind(tuned_for = "cec",  eval_set(b_cec$delta_x, b_cec$delta_y),
+              at_bound_x = b_cec$delta_x_at_bound,
+              comb_at_bound = NA, comb_at_lower = NA),
+        cbind(tuned_for = "crit", eval_set(b$delta_x, b$delta_y),
+              at_bound_x    = b$delta_x_at_bound,
+              comb_at_bound = b$comb_at_bound,
+              comb_at_lower = b$comb_at_lower))
+}
+
+res_crit_ann <- future.apply::future_mapply(
+  run_case_crit_ann, tab_horizon$age0, tab_horizon$gamma, tab_horizon$k_age,
+  scale_level, SIMPLIFY = FALSE, future.seed = TRUE)
+tab_crit_ann <- do.call(rbind, res_crit_ann)
+
+tab_crit_ann |>
+  mutate(across(c(delta_x, delta_y), ~ round(.x, 4)),
+         across(c(score, CEC, V, median_start), ~ round(.x, 3)))
+
+```
+
+```{r}
+
+tab_crit_ann_tab <- tab_crit_ann %>%
+  filter(tuned_for == "crit")
+
+fmt_row <- function(x, digits) cat(paste(formatC(x, format = "f", digits = digits), collapse = " & "), "\\\\\n")
+
+for (a0 in c(25, 40, 55)) {
+  d <- tab_crit_ann_tab[tab_crit_ann_tab$age0 == a0, ]
+  d <- d[order(d$gamma), ]
+  cat("% Start age", a0, "\n")
+  fmt_row(d$delta_x*100, 2)
+  fmt_row(d$delta_y*100, 2)
+  fmt_row(d$score, 2)
+  fmt_row(d$V, 2)
+  cat("\n")
+}
+
+
+```
+
+
+## Plots 
+
+```{r}
+
+library(dplyr); library(ggplot2); library(scales)
+
+q_cols <- c("q50", "q25", "q10", "q05")
+
+gammas_q <- c(2, 4)
+
+crit_rows <- tab_crit_ann |> filter(tuned_for == "crit", gamma %in% gammas_q)
+
+sim_crit <- function(row) {
+  p <- modifyList(par_default, list(age0 = row$age0, gamma = row$gamma, p = p_fun,
+                                    k_age = row$k_age,
+                                    delta_x = row$delta_x, delta_y = row$delta_y,
+                                    n_paths = n_paths_eval, seed = seed_eval))
+  suppressWarnings(simulate_bhs_annuity(p))
+}
+
+get_q <- function(sim, age0, g) {
+  d <- tidy_quantiles(sim, "annuity", vars = c(cB = "c_B"))
+  d <- d[d$phase == "payout" & d$age <= to_age_eval, ]
+  do.call(rbind, lapply(q_cols, function(q)
+    data.frame(age = d$age, quantile = q, value = d[[q]],
+               age0 = age0, gamma = g)))
+}
+
+q_ann <- do.call(rbind, lapply(seq_len(nrow(crit_rows)), function(i) {
+  r <- crit_rows[i, ]
+  get_q(sim_crit(r), r$age0, r$gamma)
+}))
+
+q_ann$quantile <- factor(q_ann$quantile, levels = q_cols,
+                         labels = paste0(as.numeric(sub("q", "", q_cols)), "%"))
+q_ann$gamma_lab <- factor(paste0("gamma == ", q_ann$gamma),
+                          levels = paste0("gamma == ", sort(unique(q_ann$gamma))))
+q_ann$age0_lab  <- factor(paste("Start age", q_ann$age0),
+                          levels = paste("Start age", sort(unique(q_ann$age0))))
+
+ramp <- thesis_palette(4)
+
+q_style <- data.frame(
+  q     = c("95%", "90%", "75%", "50%", "25%", "10%", "5%"),
+  col   = ramp[c(2, 2, 3, 4, 3, 2, 2)],
+  lty   = c("dotted", "dashed", "longdash", "solid", "longdash", "dashed", "dotted"),
+  width = rep(0.7, 7))
+
+gop_age <- par_default$m_age + par_default$tau
+
+quantile_plot <- ggplot(q_ann,
+                        aes(x = age, y = value, color = quantile,
+                            linetype = quantile, linewidth = quantile)) +
+  geom_line() +
+  geom_vline(xintercept = gop_age, linetype = "dotted", color = colors_complementary[1]) +
+  facet_grid(age0_lab ~ gamma_lab,
+             scales = "free_y",
+             labeller = labeller(gamma_lab = label_parsed, .default = label_value)) +
+  scale_color_manual(values = setNames(q_style$col, q_style$q)) +
+  scale_linetype_manual(values = setNames(q_style$lty, q_style$q)) +
+  scale_linewidth_manual(values = setNames(q_style$width, q_style$q)) +
+  scale_y_continuous(labels = label_comma(), limits = c(0, NA)) +
+  labs(title = "Total benefit by age: A practical strategy for Livsvarig Pension",
+       subtitle = "Tuned to the cash flow criterion, lower quantiles of simulated benefit",
+       x = "Age", y = "Benefit per year (DKK 1,000)",
+       color = NULL, linetype = NULL, linewidth = NULL) +
+  guides(color = guide_legend(nrow = 1, keywidth = unit(2.5, "lines"))) +
+  theme_thesis()
+
+quantile_plot
+
+ggsave(file.path("figures", "quantiles_bhs_annuity_crit.pdf"),
+       plot = quantile_plot, width = 7, height = 7)
+
+```
+
+# Save results 
+
+```{r eval=FALSE, include=FALSE}
+
+q_cmp_opt <- q_cmp
+
+gain_tab_q_vs_cec    <- gain_tab
+gain_tab_full_vs_sav <- gain_tab
+
+loss_df_r <- loss_df
+loss_df_i <- loss_df
+
+```
+
+```{r eval=FALSE, include=FALSE}
+
+dir.create("results", showWarnings = FALSE)
+
+keep <- c(
+  # bequest scenarios
+  "summary_df", "quantiles_df", "deterministic_df", "paths_df", "bequest_df",
+  # risk-aversion search and benchmark
+  "res_gamma", "k_opt_df", "loss_df_gamma",
+  # sensitivity tables
+  "k_opt_df_rate", "loss_df_r", "k_opt_df_i", "loss_df_i",
+  # tuned BHS and evaluation
+  "tab", "w_all", "quantiles_k", "res_bhs_cec", "res_bhs", "gain_tab_q_vs_cec",
+  # plot data
+  "quant", "q_cmp", "q_cmp_opt", "band",
+  # savings-only strategy and comparison
+  "tab_ann", "bench", "crit_tab", "gain_tab_full_vs_sav",
+  # real-life solution
+  "prem_tab", "tab_horizon", "tab_crit_ann", "q_ann",
+  # settings used
+  "par_default", "crit_bhs", "n_paths_slow", "n_paths_search", "n_paths_eval", "n_eval_optimal")
+
+missing <- setdiff(keep, ls())
+if (length(missing)) warning("Not found, not saved: ", paste(missing, collapse = ", "))
+
+save(list = intersect(keep, ls()), file = "results/thesis_results.RData")
+
+```
