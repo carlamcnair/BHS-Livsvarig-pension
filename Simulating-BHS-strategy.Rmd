@@ -2334,3 +2334,21 @@ if (length(missing)) warning("Not found, not saved: ", paste(missing, collapse =
 save(list = intersect(keep, ls()), file = "results/thesis_results.RData")
 
 ```
+```{r We can use the method instead of DEoptim eval=FALSE, include=FALSE}
+
+g <- 5
+p <- modifyList(par_default, list(gamma = g, n_paths = n_paths_eval, seed = seed_eval))
+
+t_grid <- system.time(a <- cec_dp(p, return_all = TRUE))                   # existing grid search
+t_de   <- system.time(b <- cec_dp_de(p, n_cores = 6, return_all = TRUE))   # DEoptim
+
+cmp <- data.frame(method      = c("Grid search", "DEoptim"),
+                  seconds     = c(t_grid[["elapsed"]], t_de[["elapsed"]]),
+                  EU          = c(a$eu[["EU"]],  b$eu[["EU"]]),
+                  CEC         = c(a$eu[["CEC"]], b$eu[["CEC"]]),
+                  rel_diff_EU = c(a$check$rel_diff, b$check$rel_diff))
+cmp
+
+100 * (cmp$CEC[2] / cmp$CEC[1] - 1)      # DEoptim CEC relative to the grid search, in %
+
+```
